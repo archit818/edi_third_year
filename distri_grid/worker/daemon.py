@@ -80,6 +80,7 @@ class WorkerDaemon:
         self._ml_task_coro = None
         self._inflight_batch_requests = 0
         self._pending_send_tasks: set = set()
+        self._ws_send_lock = asyncio.Lock()
 
     async def start(self):
         """Runs the worker client with automatic reconnect loops."""
@@ -115,11 +116,15 @@ class WorkerDaemon:
 
                     done, pending = await asyncio.wait(
                         [heartbeat_task, receiver_task],
-                        return_when=asyncio.FIRST_EXCEPTION,
+                        return_when=asyncio.FIRST_COMPLETED,
                     )
 
                     for task in pending:
                         task.cancel()
+                    for task in done:
+                        exc = task.exception()
+                        if exc:
+                            logger.error(f"Worker task exited with error: {exc}")
 
             except (websockets.exceptions.ConnectionClosed, ConnectionRefusedError, OSError) as e:
                 logger.warning(f"Connection lost to Master: {e}. Retrying in 3s...")
@@ -185,7 +190,11 @@ class WorkerDaemon:
                 elif msg.type == MessageType.COMMAND:
                     cmd_msg: CommandMessage = msg
                     await self._handle_command(cmd_msg)
-            except Exception:
+            except websockets.exceptions.ConnectionClosed as e:
+                logger.warning(f"Receiver WebSocket closed: {e}")
+                break
+            except Exception as e:
+                logger.exception(f"Error in worker receiver loop: {e}")
                 break
 
     async def _handle_task_assign(self, assign_msg: TaskAssignMessage):
@@ -212,9 +221,11 @@ class WorkerDaemon:
             def on_checkpoint(ckpt: CheckpointUploadMessage):
                 _track_send(self._send_message(ckpt))
 
-            def request_more_batches(target_count: int = 16):
+            def request_more_batches(target_count: int = 16, force: bool = False):
                 if not self.batch_queue or self.batch_queue.is_finished:
                     return
+                if force:
+                    self._inflight_batch_requests = 0
                 available_space = max(0, self.batch_queue.max_prefetch - self.batch_queue.queue.qsize() - self._inflight_batch_requests)
                 needed = min(available_space, max(0, target_count - self._inflight_batch_requests))
                 if needed <= 0:
@@ -225,7 +236,13 @@ class WorkerDaemon:
                     worker_id=self.worker_id,
                     request_count=needed,
                 )
-                _track_send(self._send_message(req))
+
+                async def _send_req():
+                    ok = await self._send_message(req)
+                    if not ok:
+                        self._inflight_batch_requests = max(0, self._inflight_batch_requests - needed)
+
+                _track_send(_send_req())
 
             async def _run_ml_and_notify():
                 try:
@@ -284,12 +301,16 @@ class WorkerDaemon:
             self.current_task_id = None
             self.current_task_state = TaskState.IDLE
 
-    async def _send_message(self, msg):
+    async def _send_message(self, msg) -> bool:
         if self.websocket:
             try:
-                await self.websocket.send(pack_message(msg))
-            except Exception:
-                pass
+                payload = pack_message(msg)
+                async with self._ws_send_lock:
+                    await self.websocket.send(payload)
+                return True
+            except Exception as e:
+                logger.debug(f"Failed to send message {getattr(msg, 'type', '')}: {e}")
+        return False
 
     def stop(self):
         self.is_running = False

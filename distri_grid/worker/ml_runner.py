@@ -32,7 +32,6 @@ class MLRunner:
     def __init__(self, device: str = "cpu", profiler: Optional[Any] = None):
         self.device = torch.device(device)
         self.profiler = profiler
-        self._h2d_stream = torch.cuda.Stream(device=self.device) if self.device.type == "cuda" else None
         self.model: Optional[nn.Module] = None
         self.optimizer: Optional[optim.Optimizer] = None
         self.criterion: Optional[nn.Module] = None
@@ -134,11 +133,14 @@ class MLRunner:
         last_gpu_util: Optional[float] = None
         last_tune_time = time.monotonic()
 
-        def _request_batches(count: int):
+        def _request_batches(count: int, force: bool = False):
             try:
-                request_more_batches_cb(count)
+                request_more_batches_cb(count, force=force)
             except TypeError:
-                request_more_batches_cb()
+                try:
+                    request_more_batches_cb(count)
+                except TypeError:
+                    request_more_batches_cb()
 
         # Pre-warm staging buffer on the slave before launching compute
         _request_batches(buffer_target)
@@ -148,18 +150,10 @@ class MLRunner:
             f"(target={buffer_target}, coalesce_k={coalesce_k})"
         )
 
-        def _to_device_sync(inputs: torch.Tensor, targets: torch.Tensor):
-            if self._h2d_stream is not None and self.device.type == "cuda":
-                with torch.cuda.stream(self._h2d_stream):
-                    inp = inputs.to(self.device, non_blocking=True)
-                    tgt = targets.to(self.device, non_blocking=True)
-                torch.cuda.current_stream(self.device).wait_stream(self._h2d_stream)
-                return inp, tgt
-            return inputs.to(self.device, non_blocking=True), targets.to(self.device, non_blocking=True)
-
         def _train_step(inputs: torch.Tensor, targets: torch.Tensor):
             t0 = time.time()
-            inp_dev, tgt_dev = _to_device_sync(inputs, targets)
+            inp_dev = inputs.to(self.device, non_blocking=True)
+            tgt_dev = targets.to(self.device, non_blocking=True)
             self.optimizer.zero_grad(set_to_none=True)
             outputs = self.model(inp_dev)
             loss = self.criterion(outputs, tgt_dev)
@@ -232,8 +226,8 @@ class MLRunner:
                 if self.batch_queue.is_finished:
                     logger.info("Dataset stream completed. Ending training loop.")
                     break
-                # Trigger refill in case network dropped or queue drained
-                _request_batches(buffer_target)
+                # Force refill if queue timed out waiting for network
+                _request_batches(buffer_target, force=True)
                 continue
 
             tensors = batch_data["tensors"]
@@ -267,7 +261,6 @@ class MLRunner:
                 if self.device.type != "cpu":
                     logger.warning(f"CUDA step failed ({e}). Falling back to CPU.")
                     self.device = torch.device("cpu")
-                    self._h2d_stream = None
                     self.model.to(self.device)
                     loss_val, acc_val, throughput, step_time, eff_bs = await asyncio.to_thread(
                         _train_step, inputs, targets
