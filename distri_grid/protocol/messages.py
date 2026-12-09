@@ -132,6 +132,9 @@ class StepFeedbackMessage(BaseMessage):
     accuracy: Optional[float] = None
     throughput_samples_sec: float = 0.0
     step_time_sec: float = 0.0
+    gpu_util_percent: Optional[float] = None
+    effective_batch_size: Optional[int] = None
+    buffer_depth: Optional[int] = None
 
 
 class CheckpointUploadMessage(BaseMessage):

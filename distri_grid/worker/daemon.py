@@ -69,7 +69,7 @@ class WorkerDaemon:
         else:
             self.device = "cuda:0" if self.profiler.cuda_available else "cpu"
 
-        self.ml_runner = MLRunner(device=self.device)
+        self.ml_runner = MLRunner(device=self.device, profiler=self.profiler)
         self.compute_engine = ComputeEngine()
         self.batch_queue: Optional[StreamingBatchQueue] = None
 
@@ -78,6 +78,8 @@ class WorkerDaemon:
         self.is_running = False
         self.websocket = None
         self._ml_task_coro = None
+        self._inflight_batch_requests = 0
+        self._pending_send_tasks: set = set()
 
     async def start(self):
         """Runs the worker client with automatic reconnect loops."""
@@ -153,7 +155,13 @@ class WorkerDaemon:
                 raw_msg = await self.websocket.recv()
                 if not raw_msg:
                     continue
-                
+
+                if isinstance(raw_msg, bytes):
+                    self._inflight_batch_requests = max(0, self._inflight_batch_requests - 1)
+                    if self.batch_queue:
+                        await self.batch_queue.put_binary_batch(raw_msg)
+                    continue
+
                 msg = unpack_message(raw_msg)
 
                 if msg.type == MessageType.TASK_ASSIGN:
@@ -162,6 +170,7 @@ class WorkerDaemon:
 
                 elif msg.type == MessageType.BATCH_DATA:
                     batch_msg: BatchDataMessage = msg
+                    self._inflight_batch_requests = max(0, self._inflight_batch_requests - 1)
                     if self.batch_queue:
                         if batch_msg.is_last_batch and not batch_msg.tensor_payload_b64:
                             self.batch_queue.mark_finished()
@@ -186,24 +195,37 @@ class WorkerDaemon:
 
         if assign_msg.task_type == TaskType.ML_TRAIN:
             logger.info(f"Received ML Training task: {assign_msg.task_id}")
-            # Zero-disk in-memory batch queue
-            self.batch_queue = StreamingBatchQueue(max_prefetch=8, device=self.device)
+            # Zero-disk in-memory staging buffer queue
+            self._inflight_batch_requests = 0
+            self.batch_queue = StreamingBatchQueue(max_prefetch=256, device=self.device)
             self.ml_runner.initialize_task(assign_msg, self.batch_queue)
+
+            def _track_send(coro):
+                t = asyncio.create_task(coro)
+                self._pending_send_tasks.add(t)
+                t.add_done_callback(self._pending_send_tasks.discard)
 
             # Define callbacks for runner
             def on_step(feedback: StepFeedbackMessage):
-                asyncio.create_task(self._send_message(feedback))
+                _track_send(self._send_message(feedback))
 
             def on_checkpoint(ckpt: CheckpointUploadMessage):
-                asyncio.create_task(self._send_message(ckpt))
+                _track_send(self._send_message(ckpt))
 
-            def request_more_batches(count: int = 4):
+            def request_more_batches(target_count: int = 16):
+                if not self.batch_queue or self.batch_queue.is_finished:
+                    return
+                available_space = max(0, self.batch_queue.max_prefetch - self.batch_queue.queue.qsize() - self._inflight_batch_requests)
+                needed = min(available_space, max(0, target_count - self._inflight_batch_requests))
+                if needed <= 0:
+                    return
+                self._inflight_batch_requests += needed
                 req = BatchRequestMessage(
                     task_id=assign_msg.task_id,
                     worker_id=self.worker_id,
-                    request_count=count,
+                    request_count=needed,
                 )
-                asyncio.create_task(self._send_message(req))
+                _track_send(self._send_message(req))
 
             async def _run_ml_and_notify():
                 try:
@@ -214,6 +236,8 @@ class WorkerDaemon:
                         request_more_batches_cb=request_more_batches,
                     )
                 finally:
+                    if self._pending_send_tasks:
+                        await asyncio.gather(*list(self._pending_send_tasks), return_exceptions=True)
                     self.current_task_id = None
                     self.current_task_state = TaskState.IDLE
                     status_msg = TaskStatusMessage(

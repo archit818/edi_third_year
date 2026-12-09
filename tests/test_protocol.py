@@ -20,6 +20,8 @@ from distri_grid.protocol.serialization import (
     deserialize_model_state,
     pack_message,
     unpack_message,
+    pack_binary_batch,
+    unpack_binary_batch,
 )
 
 
@@ -95,3 +97,26 @@ def test_step_feedback_message():
     assert unpacked.type == MessageType.STEP_FEEDBACK
     assert unpacked.loss == 0.4231
     assert unpacked.accuracy == 94.5
+
+
+def test_binary_batch_packing():
+    inputs = torch.randn(32, 3, 32, 32)
+    targets = torch.randint(0, 10, (32,))
+    frame = pack_binary_batch(
+        task_id="job_bin",
+        batch_id=7,
+        epoch=2,
+        step=14,
+        is_last_batch=True,
+        tensors={"inputs": inputs, "targets": targets},
+    )
+    assert isinstance(frame, bytes)
+
+    header, recovered = unpack_binary_batch(frame, device="cpu")
+    assert header["task_id"] == "job_bin"
+    assert header["batch_id"] == 7
+    assert header["epoch"] == 2
+    assert header["step"] == 14
+    assert header["is_last_batch"] is True
+    assert torch.allclose(inputs, recovered["inputs"])
+    assert torch.equal(targets, recovered["targets"])

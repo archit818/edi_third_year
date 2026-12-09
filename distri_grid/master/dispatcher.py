@@ -137,6 +137,12 @@ class Dispatcher:
             job["latest_loss"] = feedback.loss
             job["latest_accuracy"] = feedback.accuracy
             job["last_step_time"] = time.time()
+            if feedback.gpu_util_percent is not None:
+                job["gpu_util_percent"] = feedback.gpu_util_percent
+            if feedback.effective_batch_size is not None:
+                job["effective_batch_size"] = feedback.effective_batch_size
+            if feedback.buffer_depth is not None:
+                job["buffer_depth"] = feedback.buffer_depth
 
         for cb in self._step_listeners:
             try:
@@ -151,7 +157,8 @@ class Dispatcher:
         job = self.active_jobs.get(ckpt_msg.task_id)
         hyperparams = job.get("hyperparams", {}) if job else {}
         
-        saved_path = self.checkpoint_manager.save_checkpoint(
+        saved_path = await asyncio.to_thread(
+            self.checkpoint_manager.save_checkpoint,
             job_id=ckpt_msg.task_id,
             epoch=ckpt_msg.epoch,
             step=ckpt_msg.step,

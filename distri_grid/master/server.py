@@ -268,11 +268,13 @@ async def worker_websocket_endpoint(websocket: WebSocket, worker_id: str):
 
             elif msg.type == MessageType.BATCH_REQUEST:
                 req_msg: BatchRequestMessage = msg
-                count = max(1, min(req_msg.request_count, 8))
-                for _ in range(count):
-                    batch = await data_streamer.get_next_batch(req_msg.task_id, worker_id)
-                    if batch:
-                        await websocket.send_text(pack_message(batch))
+                count = max(1, min(req_msg.request_count, 128))
+                for idx in range(count):
+                    frame = await data_streamer.get_next_binary_batch(req_msg.task_id, worker_id)
+                    if frame is not None:
+                        await websocket.send_bytes(frame)
+                        if (idx + 1) % 8 == 0:
+                            await asyncio.sleep(0)
                     else:
                         # End of streaming dataset reached
                         end_batch = BatchDataMessage(
