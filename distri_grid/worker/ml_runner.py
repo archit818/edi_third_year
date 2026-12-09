@@ -126,10 +126,10 @@ class MLRunner:
 
         logger.info(f"Starting PyTorch training loop on device: {self.device}")
 
-        buffer_target = 16
+        buffer_target = 32
         coalesce_k = 1
-        max_coalesce_k = 32
-        max_buffer_target = max(16, getattr(self.batch_queue, "max_prefetch", 256))
+        max_coalesce_k = 64
+        max_buffer_target = max(32, getattr(self.batch_queue, "max_prefetch", 256))
         last_gpu_util: Optional[float] = None
         last_tune_time = time.monotonic()
 
@@ -144,7 +144,7 @@ class MLRunner:
 
         # Pre-warm staging buffer on the slave before launching compute
         _request_batches(buffer_target)
-        await self.batch_queue.wait_for_warmup(min_batches=min(16, buffer_target), timeout=2.5)
+        await self.batch_queue.wait_for_warmup(min_batches=min(24, buffer_target), timeout=2.5)
         logger.info(
             f"Staging buffer warmed with {self.batch_queue.queue.qsize()} batches "
             f"(target={buffer_target}, coalesce_k={coalesce_k})"
@@ -179,7 +179,7 @@ class MLRunner:
         async def _maybe_autotune():
             nonlocal buffer_target, coalesce_k, last_tune_time, last_gpu_util
             now = time.monotonic()
-            if now - last_tune_time < 1.5:
+            if now - last_tune_time < 1.0:
                 return
             last_tune_time = now
 

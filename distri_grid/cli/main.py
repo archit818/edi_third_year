@@ -58,7 +58,15 @@ def master(
         f"[dim]Run 'distri-grid worker --server http://<YOUR_IP>:{port}' on friend/lab machines to join.[/dim]",
         border_style="cyan"
     ))
-    uvicorn.run("distri_grid.master.server:app", host=host, port=port, reload=reload)
+    uvicorn.run(
+        "distri_grid.master.server:app",
+        host=host,
+        port=port,
+        reload=reload,
+        ws_ping_interval=30.0,
+        ws_ping_timeout=120.0,
+        ws_max_size=100 * 1024 * 1024,
+    )
 
 
 @app.command()

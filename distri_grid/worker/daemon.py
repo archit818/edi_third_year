@@ -90,8 +90,15 @@ class WorkerDaemon:
         logger.info(f"Connecting to Master at {endpoint}...")
         while self.is_running:
             try:
-                async with websockets.connect(endpoint, max_size=100 * 1024 * 1024) as ws:
+                async with websockets.connect(
+                    endpoint,
+                    max_size=100 * 1024 * 1024,
+                    ping_interval=30,
+                    ping_timeout=120,
+                    close_timeout=10,
+                ) as ws:
                     self.websocket = ws
+                    self._inflight_batch_requests = 0
                     logger.info(f"Connected to Master. Registering as '{self.worker_name}' on device '{self.device}'...")
                     
                     # 1. Send Registration
@@ -221,13 +228,13 @@ class WorkerDaemon:
             def on_checkpoint(ckpt: CheckpointUploadMessage):
                 _track_send(self._send_message(ckpt))
 
-            def request_more_batches(target_count: int = 16, force: bool = False):
+            def request_more_batches(target_count: int = 32, force: bool = False):
                 if not self.batch_queue or self.batch_queue.is_finished:
                     return
                 if force:
                     self._inflight_batch_requests = 0
                 available_space = max(0, self.batch_queue.max_prefetch - self.batch_queue.queue.qsize() - self._inflight_batch_requests)
-                needed = min(available_space, max(0, target_count - self._inflight_batch_requests))
+                needed = min(available_space, max(0, target_count - self._inflight_batch_requests), 64)
                 if needed <= 0:
                     return
                 self._inflight_batch_requests += needed

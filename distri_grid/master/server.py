@@ -244,6 +244,7 @@ async def worker_websocket_endpoint(websocket: WebSocket, worker_id: str):
     """
     await websocket.accept()
     logger.info(f"Worker connected: {worker_id}")
+    ws_send_lock = asyncio.Lock()
 
     session = None
     try:
@@ -268,12 +269,13 @@ async def worker_websocket_endpoint(websocket: WebSocket, worker_id: str):
 
             elif msg.type == MessageType.BATCH_REQUEST:
                 req_msg: BatchRequestMessage = msg
-                count = max(1, min(req_msg.request_count, 128))
+                count = max(1, min(req_msg.request_count, 64))
                 for idx in range(count):
                     frame = await data_streamer.get_next_binary_batch(req_msg.task_id, worker_id)
                     if frame is not None:
-                        await websocket.send_bytes(frame)
-                        if (idx + 1) % 8 == 0:
+                        async with ws_send_lock:
+                            await websocket.send_bytes(frame)
+                        if (idx + 1) % 4 == 0:
                             await asyncio.sleep(0)
                     else:
                         # End of streaming dataset reached
@@ -285,7 +287,8 @@ async def worker_websocket_endpoint(websocket: WebSocket, worker_id: str):
                             is_last_batch=True,
                             tensor_payload_b64="",
                         )
-                        await websocket.send_text(pack_message(end_batch))
+                        async with ws_send_lock:
+                            await websocket.send_text(pack_message(end_batch))
                         break
 
             elif msg.type == MessageType.STEP_FEEDBACK:
@@ -294,9 +297,17 @@ async def worker_websocket_endpoint(websocket: WebSocket, worker_id: str):
 
             elif msg.type == MessageType.CHECKPOINT_UPLOAD:
                 ckpt_msg: CheckpointUploadMessage = msg
-                saved_path = await dispatcher.handle_checkpoint_upload(ckpt_msg)
-                ack = BaseMessage(type=MessageType.CHECKPOINT_ACK)
-                await websocket.send_text(pack_message(ack))
+
+                async def _save_and_ack(cm=ckpt_msg):
+                    try:
+                        await dispatcher.handle_checkpoint_upload(cm)
+                        ack = BaseMessage(type=MessageType.CHECKPOINT_ACK)
+                        async with ws_send_lock:
+                            await websocket.send_text(pack_message(ack))
+                    except Exception as ckpt_err:
+                        logger.warning(f"Background checkpoint save failed for {worker_id}: {ckpt_err}")
+
+                asyncio.create_task(_save_and_ack())
 
             elif msg.type == MessageType.MINING_FEEDBACK:
                 mining_msg: MiningFeedbackMessage = msg

@@ -6,6 +6,7 @@ to ensure 100% fault tolerance if remote worker PCs turn off or disconnect.
 import os
 import time
 import json
+import threading
 from pathlib import Path
 from typing import Optional, Dict, Any, List
 import torch
@@ -20,6 +21,7 @@ class CheckpointManager:
     def __init__(self, base_dir: str = "./checkpoints"):
         self.base_dir = Path(base_dir)
         self.base_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
 
     def get_job_dir(self, job_id: str) -> Path:
         job_dir = self.base_dir / job_id
@@ -58,44 +60,45 @@ class CheckpointManager:
             "optimizer_state_dict": state_data.get("optimizer_state_dict", {}),
         }
 
-        # Save specific step checkpoint
-        torch.save(save_payload, ckpt_path)
+        with self._lock:
+            # Save specific step checkpoint
+            torch.save(save_payload, ckpt_path)
 
-        # Update latest.pt symlink/file
-        latest_path = job_dir / "latest.pt"
-        torch.save(save_payload, latest_path)
+            # Update latest.pt file
+            latest_path = job_dir / "latest.pt"
+            torch.save(save_payload, latest_path)
 
-        # Update metadata index
-        meta_path = job_dir / "metadata.json"
-        meta = self.get_job_metadata(job_id)
-        best_loss = meta.get("best_loss")
-        is_best = best_loss is None or loss < best_loss
+            # Update metadata index
+            meta_path = job_dir / "metadata.json"
+            meta = self.get_job_metadata(job_id)
+            best_loss = meta.get("best_loss")
+            is_best = best_loss is None or loss < best_loss
 
-        if is_best:
-            best_path = job_dir / "best.pt"
-            torch.save(save_payload, best_path)
-            meta["best_loss"] = loss
-            meta["best_checkpoint"] = str(ckpt_path)
+            if is_best:
+                best_path = job_dir / "best.pt"
+                torch.save(save_payload, best_path)
+                meta["best_loss"] = loss
+                meta["best_checkpoint"] = str(ckpt_path)
 
-        meta["last_epoch"] = epoch
-        meta["last_step"] = step
-        meta["latest_loss"] = loss
-        meta["latest_accuracy"] = accuracy
-        meta["last_updated"] = time.time()
-        
-        if "checkpoints" not in meta:
-            meta["checkpoints"] = []
-        meta["checkpoints"].append({
-            "filename": ckpt_filename,
-            "epoch": epoch,
-            "step": step,
-            "loss": loss,
-            "accuracy": accuracy,
-            "timestamp": time.time(),
-        })
+            meta["last_epoch"] = epoch
+            meta["last_step"] = step
+            meta["latest_loss"] = loss
+            meta["latest_accuracy"] = accuracy
+            meta["last_updated"] = time.time()
+            
+            if "checkpoints" not in meta:
+                meta["checkpoints"] = []
+            meta["checkpoints"].append({
+                "filename": ckpt_filename,
+                "epoch": epoch,
+                "step": step,
+                "loss": loss,
+                "accuracy": accuracy,
+                "timestamp": time.time(),
+            })
 
-        with open(meta_path, "w") as f:
-            json.dump(meta, f, indent=2)
+            with open(meta_path, "w") as f:
+                json.dump(meta, f, indent=2)
 
         return str(ckpt_path)
 
