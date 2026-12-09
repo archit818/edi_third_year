@@ -229,7 +229,7 @@ class WorkerDaemon:
                 _track_send(self._send_message(ckpt))
 
             def request_more_batches(target_count: int = 32, force: bool = False):
-                if not self.batch_queue or self.batch_queue.is_finished:
+                if not self.batch_queue or self.batch_queue.is_finished or not self.batch_queue.has_ram_budget():
                     return
                 if force:
                     self._inflight_batch_requests = 0

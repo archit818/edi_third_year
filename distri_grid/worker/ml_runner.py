@@ -9,6 +9,7 @@ import logging
 from typing import Dict, Any, Optional, Callable, Tuple
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import torch.optim as optim
 
 from distri_grid.protocol.messages import (
@@ -52,7 +53,7 @@ class MLRunner:
 
         # 1. Instantiate Model
         if assign_msg.model_code and assign_msg.model_class_name:
-            local_scope: Dict[str, Any] = {"torch": torch, "nn": nn}
+            local_scope: Dict[str, Any] = {"torch": torch, "nn": nn, "F": F}
             exec(assign_msg.model_code, globals(), local_scope)
             model_cls = local_scope.get(assign_msg.model_class_name)
             if not model_cls:

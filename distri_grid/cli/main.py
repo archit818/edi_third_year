@@ -232,10 +232,12 @@ def stop_mining(
 
 @app.command("run-example")
 def run_example(
-    name: str = typer.Option("synthetic", help="Example workload ('synthetic' or 'cnn')"),
+    name: str = typer.Option("synthetic", help="Example workload ('synthetic', 'cnn', or 'benchmark')"),
     epochs: int = typer.Option(3, help="Number of training epochs"),
     batch_size: int = typer.Option(32, help="Mini-batch size"),
     lr: float = typer.Option(0.005, help="Learning rate"),
+    samples: Optional[int] = typer.Option(None, help="Override synthetic dataset sample count"),
+    worker: Optional[str] = typer.Option(None, help="Target worker name or worker_id"),
     server: str = typer.Option("http://localhost:8000", help="Master server URL"),
 ):
     """
@@ -259,6 +261,8 @@ def run_example(
                 "epochs": epochs,
                 "batch_size": batch_size,
                 "lr": lr,
+                "samples": samples,
+                "target_worker": worker,
             }
             resp = client.post(f"{server}/api/jobs/synthetic", json=payload)
             if resp.status_code != 200:
@@ -267,9 +271,11 @@ def run_example(
 
             data = resp.json()
             task_id = data.get("task_id")
+            job_meta = data.get("job", {})
+            assigned = ", ".join(job_meta.get("workers", [])) or "auto"
             total_steps = data.get("total_steps") or ((640 // batch_size) * epochs)
             steps_per_epoch = max(1, total_steps // max(1, epochs))
-            console.print(f"[bold green][OK] Job submitted to cluster: {task_id}[/bold green]")
+            console.print(f"[bold green][OK] Job submitted: {task_id} -> Worker(s): {assigned}[/bold green]")
 
             # Poll progress
             with Progress(
@@ -279,14 +285,18 @@ def run_example(
                 TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
                 TextColumn("| Loss: [bold red]{task.fields[loss]}[/bold red]"),
                 TextColumn("| Acc: [bold green]{task.fields[acc]}[/bold green]%"),
+                TextColumn("| GPU: [bold cyan]{task.fields[gpu]}[/bold cyan]"),
+                TextColumn("| BS: [bold yellow]{task.fields[bs]}[/bold yellow]"),
                 TimeRemainingColumn(),
                 console=console,
             ) as progress:
                 train_task = progress.add_task(
-                    "Training on Remote Worker...",
+                    f"Training {job_meta.get('model_class_name', 'Model')}...",
                     total=total_steps,
                     loss="--",
                     acc="--",
+                    gpu="--",
+                    bs=str(batch_size),
                 )
 
                 last_step = 0
@@ -301,6 +311,8 @@ def run_example(
                             cur_step = job_data.get("current_step", 0) + (job_data.get("current_epoch", 0) * steps_per_epoch)
                             loss_val = job_data.get("latest_loss")
                             acc_val = job_data.get("latest_accuracy")
+                            gpu_val = job_data.get("gpu_util_percent")
+                            bs_val = job_data.get("effective_batch_size")
                             state = resp_json.get("status") or job_data.get("state") or job_data.get("status")
 
                             if cur_step > last_step:
@@ -312,6 +324,8 @@ def run_example(
                                     advance=advance_by,
                                     loss=f"{loss_val:.4f}" if loss_val is not None else "--",
                                     acc=f"{acc_val:.1f}" if acc_val is not None else "--",
+                                    gpu=f"{gpu_val:.0f}%" if gpu_val is not None else "--",
+                                    bs=str(bs_val) if bs_val is not None else str(batch_size),
                                 )
                             else:
                                 idle_ticks += 1

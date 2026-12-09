@@ -1,0 +1,257 @@
+================================================================================
+DISTRIBUTED PYTORCH TRAINING & ON-DEMAND COMPUTE GRID (DistriGrid)
+COMPREHENSIVE PROJECT REPORT
+================================================================================
+
+1. EXECUTIVE SUMMARY
+--------------------------------------------------------------------------------
+DistriGrid is a Master-Slave distributed compute and PyTorch model training
+system designed to pool heterogeneous consumer GPUs (gaming laptops, desktop
+PCs, and college lab machines) over LAN or internet tunnels (Tailscale / Ngrok).
+
+Core Design Principles:
+  1) Zero-Disk Dataset Security on Workers:
+     Datasets remain strictly in the Master laptop's RAM/disk. Mini-batches are
+     streamed dynamically over WebSockets directly into remote Worker RAM and
+     GPU VRAM, trained, and discarded immediately. Zero dataset files are ever
+     written to remote worker disks.
+  2) Master-Side Persistent Checkpointing & Fault Tolerance:
+     Model weights, optimizer states, and training telemetry (metadata.json,
+     latest.pt, best.pt) are continuously persisted on the Master laptop under
+     ./checkpoints/<job_id>/. If a friend's PC disconnects or turns off, training
+     state is preserved on the Master for recovery.
+  3) High-Throughput GPU Utilization & Priority Preemption:
+     Workers stage batches in an in-memory host RAM buffer, exponentially ramp
+     both buffer depth and coalesced GPU batch size toward 80-100% GPU SM
+     utilization, and automatically preempt background compute/mining tasks
+     whenever a higher-priority ML training job starts.
+
+
+2. SYSTEM ARCHITECTURE
+--------------------------------------------------------------------------------
++------------------------------------------------------------------------------+
+|                     MASTER COORDINATOR (User Laptop)                         |
+|                                                                              |
+|  [Typer + Rich CLI / SDK] ---> [FastAPI REST + WebSocket Hub (server.py)]    |
+|                                    |             |               |           |
+|                                    v             v               v           |
+|                           [WorkerManager]  [DataStreamer]  [Dispatcher]      |
+|                           (Heartbeats &    (In-Memory       (ML > Mining     |
+|                            Telemetry)       Iterator)        Preemption)     |
+|                                                                  |           |
+|                                                                  v           |
+|                                                         [CheckpointManager]  |
+|                                                         (.pt + metadata.json)|
++------------------------------------------------------------------------------+
+                                     ^
+                                     |  WebSocket Transport (LAN / Tailscale)
+                                     |  - Binary Frames: Raw Contiguous Tensors
+                                     |  - JSON Frames: Control, Heartbeats,
+                                     |                 Feedback, Checkpoints
+                                     v
++------------------------------------------------------------------------------+
+|                     SLAVE WORKER NODE (Friend's RTX GPU PC)                  |
+|                                                                              |
+|  [WorkerDaemon] <---> [HardwareProfiler (CUDA + nvidia-smi)]                 |
+|       |                                                                      |
+|       +---> [StreamingBatchQueue (Pinned Host RAM Staging Buffer)]           |
+|       |            |                                                         |
+|       |            v                                                         |
+|       |     [MLRunner (PyTorch + Exponential Buffer/Batch AutoTuner)]        |
+|       |                                                                      |
+|       +---> [ComputeEngine (Multi-Threaded SHA-256 Proof-of-Work)]           |
++------------------------------------------------------------------------------+
+
+
+3. MODULE-BY-MODULE SPECIFICATION
+--------------------------------------------------------------------------------
+Protocol Layer:
+  - distri_grid/protocol/messages.py
+      Typed Pydantic message schemas: WorkerRegistration, HeartbeatMessage,
+      TaskAssignMessage, BatchRequestMessage, BatchDataMessage,
+      StepFeedbackMessage (with gpu_util_percent, effective_batch_size,
+      buffer_depth), CheckpointUploadMessage, MiningFeedbackMessage,
+      CommandMessage, TaskStatusMessage.
+  - distri_grid/protocol/serialization.py
+      Zero-base64 binary batch framing (pack_binary_batch / unpack_binary_batch:
+      [4-byte uint32 header length][UTF-8 JSON header][raw contiguous tensor
+      bytes], with optional pin_memory for host RAM) plus base64 torch.save
+      helpers for model/optimizer state dicts.
+
+Master Hub:
+  - distri_grid/master/server.py
+      FastAPI REST endpoints (/api/status, /api/workers, /api/checkpoints,
+      /api/mine/start, /api/mine/stop, /api/jobs/synthetic, /api/jobs/{task_id})
+      and WebSocket endpoint /ws/worker/{worker_id} with per-connection
+      ws_send_lock, 64-batch burst streaming, and non-blocking background
+      checkpoint persistence.
+  - distri_grid/master/worker_manager.py
+      Tracks registered workers, live hardware telemetry, heartbeat liveness
+      (8-second timeout), and cluster-wide GPU/VRAM totals.
+  - distri_grid/master/data_streamer.py
+      Wraps PyTorch DataLoader in an async-locked StreamSession across epochs
+      and encodes binary tensor frames off-thread via asyncio.to_thread.
+  - distri_grid/master/checkpoint_manager.py
+      Thread-safe (threading.Lock) disk persistence of per-step checkpoints,
+      latest.pt, best.pt, and metadata.json on the Master laptop.
+  - distri_grid/master/dispatcher.py
+      Selects GPU workers, preempts active mining jobs when ML starts, routes
+      step feedback, and manages job states.
+
+Worker Daemon:
+  - distri_grid/worker/daemon.py
+      Persistent WebSocket client with keepalive hardening (ping_interval=30,
+      ping_timeout=120), serialized ws_send_lock, FIRST_COMPLETED task
+      supervision, inflight batch request accounting, and task flush before
+      sending COMPLETED.
+  - distri_grid/worker/hardware.py
+      Detects PyTorch CUDA availability and queries nvidia-smi for real-time
+      GPU core utilization %, VRAM used/total, and temperature.
+  - distri_grid/worker/streaming_dataset.py
+      StreamingBatchQueue (capacity 256) with pinned host RAM staging,
+      wait_for_warmup, queue starvation tracking, and batch coalescing
+      (get_coalesced_batch).
+  - distri_grid/worker/ml_runner.py
+      Dynamically builds transmitted nn.Module models, runs training steps in
+      asyncio.to_thread, and executes the exponential AutoTuner with CUDA OOM
+      backoff.
+  - distri_grid/worker/compute_engine.py
+      Multi-threaded SHA-256 compute engine supporting PAUSE, RESUME, STOP, and
+      timed sessions.
+
+CLI & SDK:
+  - distri_grid/cli/main.py
+      Typer + Rich CLI commands: master, worker, status, run-example, mine,
+      stop-mining, checkpoints.
+  - distri_grid/sdk/trainer.py
+      High-level DistriTrainer Python SDK interface.
+
+
+4. KEY ENGINEERING BOTTLENECKS DIAGNOSED & SOLVED
+--------------------------------------------------------------------------------
+1) CPU-Only PyTorch Wheel Resolution (requirements.txt):
+   Using --extra-index-url for CUDA PyTorch allowed pip to pick newer CPU-only
+   wheels from PyPI. Installing explicitly with --index-url
+   https://download.pytorch.org/whl/cu124 ensures CUDA GPU execution.
+
+2) Base64 + torch.save Serialization Overhead:
+   JSON text frames carrying base64-encoded torch.save payloads inflated network
+   traffic by ~33% and added CPU overhead. Switching batch transport to raw
+   binary WebSocket frames reduces size and eliminates pickle/base64 overhead.
+
+3) Periodic 21-24 Second Stalls & Lost Batches:
+   Default 20-second WebSocket ping_timeout values combined with synchronous disk
+   checkpoint writes inside the WebSocket loop caused silent 20s + 3s reconnect
+   cycles that dropped in-flight batches. Increasing keepalive timeouts
+   (ping_interval=30, ping_timeout=120), offloading checkpoint saves to
+   background tasks under threading.Lock, serializing socket sends with
+   ws_send_lock, and aligning Master/Worker burst caps (64) keeps training
+   continuous.
+
+4) Small-Batch GPU Underutilization (5-9%):
+   Small mini-batches (16-32 samples) finish on an RTX GPU in sub-millisecond
+   time, leaving GPU cores idle between Python/network steps. The worker-side
+   staging buffer + exponential coalescing AutoTuner concatenates queued
+   batches (1 -> 2 -> 4 -> ... -> 64) to raise compute density per step.
+
+
+5. HOW THE SYSTEM WILL BEHAVE WHEN ALL PHASES ARE IMPLEMENTED
+--------------------------------------------------------------------------------
+Once the remaining Phase 3 and SDK items (Section 6) are completed alongside the
+already-implemented Phase 1 and Phase 2 engine, an end-to-end training session
+behaves as follows:
+
+Stage A - Cluster Discovery & Accurate Capability Reporting:
+  - Master starts with: distri-grid master --host 0.0.0.0 --port 8000
+  - Friends' GPU PCs join with:
+      distri-grid worker --server http://<MASTER_IP>:8000 --name "Friend-Rig"
+  - HardwareProfiler verifies actual torch.cuda.is_available() execution before
+    advertising gpu_available=True. If a worker lacks a CUDA PyTorch wheel, it
+    logs a clear warning and registers as CPU-only so GPU jobs are never routed
+    to a CPU fallback silently.
+  - "distri-grid status" displays online workers, VRAM, GPU %, Temp, CPU %, RAM %.
+
+Stage B - Background Compute & Priority Preemption:
+  - Idle cluster compute can be started via "distri-grid mine --duration 2h".
+  - When an ML job starts, Dispatcher automatically sends PAUSE/STOP to mining
+    workers so 100% of GPU and CPU resources are dedicated to training.
+
+Stage C - Uninterrupted Streaming, Warmup & Exponential GPU Ramp (80-100%):
+  1. Job Dispatch: Master sends TASK_ASSIGN (model code, hyperparameters, and
+     optional resume checkpoint) to selected/targeted GPU workers.
+  2. Staging Buffer Warmup (Zero-Disk RAM): Before step 1 runs, the worker
+     pre-fetches an initial batch window (32 batches) over binary WebSocket
+     frames into pinned host RAM (pin_memory=True). Zero dataset files touch
+     the worker's disk.
+  3. Continuous Pipelined Execution:
+     - PyTorch forward/backward/optimizer steps execute off the asyncio loop via
+       asyncio.to_thread while the WebSocket receiver concurrently refills the
+       staging buffer whenever queue occupancy drops below 50%.
+     - Master disk checkpointing runs asynchronously in background threads under
+       threading.Lock without pausing batch delivery.
+  4. Exponential Auto-Tuning Loop (every 1.0s):
+     - Buffer Axis (buffer_target): Starts at 32; doubles (32 -> 64 -> 128 ->
+       256, bounded by a safe % of host RAM) whenever queue starvation occurs or
+       buffer depth falls behind coalesce_k * 4, eliminating network waits.
+     - Compute Axis (coalesce_k): Monitors live nvidia-smi GPU utilization and
+       VRAM ratio. While gpu_util < 80% and vram_used < 75%, coalesce_k doubles
+       (1 -> 2 -> 4 -> 8 -> 16 -> 32 -> 64), merging queued batches via
+       torch.cat into larger GPU super-batches.
+     - Guardrails: Ramping stabilizes once GPU utilization reaches 80-100% (or
+       VRAM reaches 75%). If torch.cuda.OutOfMemoryError occurs, CUDA cache is
+       cleared and coalesce_k is halved below the OOM ceiling.
+
+Stage D - Prolonged Observability, Fault Recovery & Clean Completion:
+  - During prolonged benchmarks or real training runs (CLI --name benchmark /
+    --samples or Python DistriTrainer over HTTP), the Master CLI displays live
+    loss, accuracy, remote GPU %, effective coalesced batch size, and buffer
+    depth.
+  - Checkpoints stream continuously to ./checkpoints/<job_id>/ on Master. If a
+    worker drops off the network, Master can resume from latest.pt on another
+    worker or upon reconnection.
+  - At the end of the dataset, the worker flushes all pending feedback and final
+    checkpoints before sending TASK_STATUS: COMPLETED.
+
+
+6. IMPLEMENTATION STATUS SUMMARY
+--------------------------------------------------------------------------------
+Implemented:
+  - Core Master-Worker FastAPI + WebSocket hub, worker registry, compute engine,
+    and ML > Mining priority preemption.
+  - Phase 1: Binary tensor framing, non-blocking Master streaming/checkpointing,
+    thread-safe CheckpointManager, slave pinned-RAM staging buffer, WebSocket
+    keepalive hardening, and aligned 64-batch burst caps.
+  - Phase 2: Worker-side pre-warmup, off-loop training execution, and
+    exponential buffer/coalesce AutoTuner with CUDA OOM backoff.
+
+Remaining (Phase 3 & SDK):
+  - Display live gpu_util_percent, effective_batch_size, and buffer_depth in
+    "distri-grid run-example" progress output and add --worker targeting.
+  - Add prolonged benchmark parameters (--samples / --duration) to keep GPU
+    workloads running continuously for 60-180+ seconds.
+  - Add an explicit host RAM byte-budget cap (e.g., 25% of RAM) to
+    StreamingBatchQueue.
+  - Update DistriTrainer.fit_async (distri_grid/sdk/trainer.py) to submit jobs
+    over HTTP/WebSocket to the running Master server instead of an in-process
+    dispatcher, and inject torch.nn.functional as F into MLRunner's exec scope.
+  - Update HardwareProfiler (distri_grid/worker/hardware.py) to report
+    gpu_available=False with a warning when PyTorch lacks CUDA support.
+
+
+7. VERIFICATION & QUICK COMMANDS
+--------------------------------------------------------------------------------
+Run protocol & binary framing unit tests:
+  pytest tests/test_protocol.py -v    (5/5 passing)
+
+Start Master Hub:
+  distri-grid master --host 0.0.0.0 --port 8000
+
+Start Worker Node (with CUDA PyTorch installed):
+  distri-grid worker --server http://<MASTER_IP>:8000 --name "Friend-RTX4050"
+
+Run GPU CNN Workload:
+  distri-grid run-example --name cnn --epochs 20 --batch-size 32 --lr 0.001
+
+Watch 60-Second Live GPU Telemetry:
+  python examples/watch_gpu_1min.py --mode cluster --workload cnn --batch-size 32 --epochs 15 --duration 60
+================================================================================

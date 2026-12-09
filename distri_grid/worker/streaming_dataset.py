@@ -7,6 +7,7 @@ dataset files are ever written to the worker PC's disk.
 import time
 import asyncio
 from typing import Dict, Any, Optional, List
+import psutil
 import torch
 from distri_grid.protocol.serialization import deserialize_tensors, unpack_binary_batch
 
@@ -18,10 +19,12 @@ class StreamingBatchQueue:
     eliminate network stalls during training.
     """
 
-    def __init__(self, max_prefetch: int = 256, device: str = "cpu"):
+    def __init__(self, max_prefetch: int = 256, device: str = "cpu", max_ram_fraction: float = 0.25):
         self.device = device
         self.pin_memory = "cuda" in str(device)
         self.max_prefetch = max_prefetch
+        total_ram = psutil.virtual_memory().total
+        self.max_ram_bytes = max(256 * 1024 * 1024, int(total_ram * max_ram_fraction))
         self.queue: asyncio.Queue = asyncio.Queue(maxsize=max_prefetch)
         self.is_finished = False
         self.starvation_count = 0
@@ -151,6 +154,9 @@ class StreamingBatchQueue:
             "is_last": any(it["is_last"] for it in items),
             "coalesced_count": len(items),
         }
+
+    def has_ram_budget(self) -> bool:
+        return self.buffered_bytes < self.max_ram_bytes
 
     def pop_starvation_count(self) -> int:
         count = self.starvation_count

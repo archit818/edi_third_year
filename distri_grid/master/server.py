@@ -110,6 +110,8 @@ class SyntheticJobRequest(BaseModel):
     epochs: int = 3
     batch_size: int = 32
     lr: float = 0.005
+    samples: Optional[int] = None
+    target_worker: Optional[str] = None
 
 
 @app.post("/api/jobs/synthetic")
@@ -118,12 +120,24 @@ async def run_synthetic_job(req: SyntheticJobRequest):
     import torch
     from torch.utils.data import DataLoader, TensorDataset
 
-    if not worker_manager.get_online_workers():
+    online_workers = worker_manager.get_online_workers()
+    if not online_workers:
         raise HTTPException(status_code=400, detail="No online workers connected to accept ML job.")
 
+    target_worker_ids = None
+    if req.target_worker:
+        needle = req.target_worker.strip().lower()
+        matched = [
+            w.worker_id for w in online_workers
+            if w.worker_id.lower() == needle or w.name.lower() == needle
+        ]
+        if not matched:
+            raise HTTPException(status_code=404, detail=f"Online worker '{req.target_worker}' not found.")
+        target_worker_ids = matched
+
     workload = req.name.strip().lower()
-    if workload in ("cnn", "mnist", "stress", "gpu"):
-        num_samples = 2048
+    if workload in ("cnn", "mnist", "stress", "gpu", "benchmark"):
+        num_samples = req.samples or (4096 if workload == "benchmark" else 2048)
         num_classes = 10
         X = torch.randn(num_samples, 3, 32, 32)
         y = torch.randint(0, num_classes, (num_samples,))
@@ -181,7 +195,7 @@ class GPUStressConvNet(nn.Module):
         return self.classifier(x)
 """
     else:
-        num_samples = 640
+        num_samples = req.samples or 640
         in_features = 32
         num_classes = 4
 
@@ -219,6 +233,7 @@ class ClassifierNet(nn.Module):
         hyperparams={"lr": req.lr, "optimizer": "Adam", "loss": "CrossEntropyLoss"},
         dataloader=dataloader,
         epochs=req.epochs,
+        target_worker_ids=target_worker_ids,
     )
     return {"status": "submitted", "task_id": task_id, "total_steps": total_steps, "job": job_info}
 

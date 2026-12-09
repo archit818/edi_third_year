@@ -5,9 +5,12 @@ Auto-detects NVIDIA CUDA GPUs, VRAM capacity, CPU resources, and thermals.
 import os
 import platform
 import subprocess
+import logging
 import psutil
 from typing import Dict, Any, Optional
 import torch
+
+logger = logging.getLogger("distri_grid.hardware")
 
 
 class HardwareProfiler:
@@ -51,6 +54,10 @@ class HardwareProfiler:
                     self.device_name = name_out.stdout.strip().split("\n")[0]
                 except Exception:
                     self.device_name = "NVIDIA GPU (CUDA wheel needed)"
+                logger.warning(
+                    f"NVIDIA GPU '{self.device_name}' detected via nvidia-smi, but torch.cuda.is_available() is False. "
+                    "Install CUDA PyTorch (pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124) to train on GPU."
+                )
 
     def _query_nvidia_smi(self) -> Optional[Dict[str, float]]:
         """Queries nvidia-smi for accurate real-time GPU core %, temperature, and memory."""
@@ -81,9 +88,9 @@ class HardwareProfiler:
             "platform": self.platform,
             "cpu_cores": self.cpu_cores,
             "ram_gb": self.total_ram_gb,
-            "gpu_available": self.cuda_available or bool(self.device_name and "NVIDIA" in self.device_name),
-            "gpu_name": self.device_name,
-            "gpu_vram_mb": self.gpu_vram_mb,
+            "gpu_available": self.cuda_available,
+            "gpu_name": self.device_name if self.cuda_available else (f"{self.device_name} [CPU-only PyTorch]" if self.device_name else None),
+            "gpu_vram_mb": self.gpu_vram_mb if self.cuda_available else 0.0,
             "cuda_version": self.cuda_version,
         }
 
