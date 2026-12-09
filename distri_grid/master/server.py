@@ -125,7 +125,7 @@ async def run_synthetic_job(req: SyntheticJobRequest):
     if workload in ("cnn", "mnist", "stress", "gpu"):
         num_samples = 2048
         num_classes = 10
-        X = torch.randn(num_samples, 3, 64, 64)
+        X = torch.randn(num_samples, 3, 32, 32)
         y = torch.randint(0, num_classes, (num_samples,))
         model_class_name = "GPUStressConvNet"
         model_code = """
@@ -135,32 +135,50 @@ import torch.nn as nn
 class GPUStressConvNet(nn.Module):
     def __init__(self):
         super().__init__()
-        self.features = nn.Sequential(
-            nn.Conv2d(3, 64, kernel_size=3, padding=1),
-            nn.BatchNorm2d(64),
-            nn.ReLU(inplace=True),
-            nn.Conv2d(64, 128, kernel_size=3, padding=1),
+        self.stem = nn.Sequential(
+            nn.Conv2d(3, 128, kernel_size=3, padding=1),
             nn.BatchNorm2d(128),
             nn.ReLU(inplace=True),
-            nn.MaxPool2d(2, 2),
             nn.Conv2d(128, 256, kernel_size=3, padding=1),
             nn.BatchNorm2d(256),
             nn.ReLU(inplace=True),
-            nn.MaxPool2d(2, 2),
+        )
+        self.stage1 = nn.Sequential(
             nn.Conv2d(256, 256, kernel_size=3, padding=1),
             nn.BatchNorm2d(256),
             nn.ReLU(inplace=True),
-            nn.AdaptiveAvgPool2d((4, 4)),
+            nn.Conv2d(256, 256, kernel_size=3, padding=1),
+            nn.BatchNorm2d(256),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(256, 256, kernel_size=3, padding=1),
+            nn.BatchNorm2d(256),
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(2, 2),
+        )
+        self.stage2 = nn.Sequential(
+            nn.Conv2d(256, 512, kernel_size=3, padding=1),
+            nn.BatchNorm2d(512),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(512, 512, kernel_size=3, padding=1),
+            nn.BatchNorm2d(512),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(512, 512, kernel_size=3, padding=1),
+            nn.BatchNorm2d(512),
+            nn.ReLU(inplace=True),
+            nn.AdaptiveAvgPool2d((1, 1)),
         )
         self.classifier = nn.Sequential(
             nn.Flatten(),
-            nn.Linear(256 * 4 * 4, 512),
+            nn.Linear(512, 512),
             nn.ReLU(inplace=True),
             nn.Linear(512, 10),
         )
 
     def forward(self, x):
-        return self.classifier(self.features(x))
+        x = self.stem(x)
+        x = self.stage1(x)
+        x = self.stage2(x)
+        return self.classifier(x)
 """
     else:
         num_samples = 640

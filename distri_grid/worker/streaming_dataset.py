@@ -24,7 +24,7 @@ class StreamingBatchQueue:
         """
         Deserializes received batch in memory and queues it for the training runner.
         """
-        tensors = deserialize_tensors(payload_b64, device=self.device)
+        tensors = await asyncio.to_thread(deserialize_tensors, payload_b64, self.device)
         await self.queue.put({
             "tensors": tensors,
             "epoch": epoch,
