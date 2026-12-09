@@ -291,13 +291,11 @@ class MLRunner:
             ckpt_bucket = step_counter // max(1, self.checkpoint_interval_steps)
             if ckpt_bucket > last_ckpt_bucket or is_last:
                 last_ckpt_bucket = ckpt_bucket
-                ckpt_payload = await asyncio.to_thread(
-                    serialize_model_state,
-                    {
-                        "model_state_dict": self.model.state_dict(),
-                        "optimizer_state_dict": self.optimizer.state_dict(),
-                    },
-                )
+                # Include optimizer state on final checkpoint; keep intermediate syncs compact
+                state_bundle = {"model_state_dict": self.model.state_dict()}
+                if is_last:
+                    state_bundle["optimizer_state_dict"] = self.optimizer.state_dict()
+                ckpt_payload = await asyncio.to_thread(serialize_model_state, state_bundle)
                 ckpt_msg = CheckpointUploadMessage(
                     task_id=self.task_assign.task_id,
                     worker_id=worker_id,

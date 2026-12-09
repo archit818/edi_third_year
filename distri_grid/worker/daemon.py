@@ -92,7 +92,7 @@ class WorkerDaemon:
             try:
                 async with websockets.connect(
                     endpoint,
-                    max_size=100 * 1024 * 1024,
+                    max_size=512 * 1024 * 1024,
                     ping_interval=30,
                     ping_timeout=120,
                     close_timeout=10,

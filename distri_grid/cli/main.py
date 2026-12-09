@@ -65,7 +65,7 @@ def master(
         reload=reload,
         ws_ping_interval=30.0,
         ws_ping_timeout=120.0,
-        ws_max_size=100 * 1024 * 1024,
+        ws_max_size=512 * 1024 * 1024,
     )
 
 
@@ -301,10 +301,19 @@ def run_example(
 
                 last_step = 0
                 idle_ticks = 0
+                not_found_ticks = 0
                 while True:
                     time.sleep(0.5)
                     try:
                         job_resp = client.get(f"{server}/api/jobs/{task_id}")
+                        if job_resp.status_code == 404:
+                            not_found_ticks += 1
+                            if not_found_ticks >= 3:
+                                console.print(f"\n[yellow]Job {task_id} no longer found on Master (404). Stopping poll.[/yellow]")
+                                return
+                            continue
+                        not_found_ticks = 0
+
                         if job_resp.status_code == 200:
                             resp_json = job_resp.json()
                             job_data = resp_json.get("job", {})
@@ -330,10 +339,22 @@ def run_example(
                             else:
                                 idle_ticks += 1
 
-                            # If state is marked completed, or all steps reached, or 98%+ finished with no more steps
-                            if (state and state.lower() in ("completed", "done")) or cur_step >= total_steps or (cur_step >= total_steps - 1 and idle_ticks >= 4):
+                            if (state and state.lower() in ("completed", "done", "failed", "cancelled")) or cur_step >= total_steps or (cur_step >= total_steps - 1 and idle_ticks >= 4):
                                 progress.update(train_task, completed=total_steps)
                                 break
+
+                            # If no progress for 5s, check if all assigned workers have finished/gone idle
+                            if idle_ticks >= 10:
+                                w_resp = client.get(f"{server}/api/workers")
+                                if w_resp.status_code == 200:
+                                    w_list = w_resp.json().get("workers", [])
+                                    still_running = any(
+                                        w.get("is_alive") and w.get("active_task_id") == task_id
+                                        for w in w_list
+                                    )
+                                    if not still_running:
+                                        progress.update(train_task, completed=total_steps)
+                                        break
                     except Exception:
                         pass
 
