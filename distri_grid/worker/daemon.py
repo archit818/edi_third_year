@@ -81,6 +81,7 @@ class WorkerDaemon:
         self._inflight_batch_requests = 0
         self._pending_send_tasks: set = set()
         self._ws_send_lock = asyncio.Lock()
+        self._checkpoint_in_flight = False
 
     async def start(self):
         """Runs the worker client with automatic reconnect loops."""
@@ -226,7 +227,18 @@ class WorkerDaemon:
                 _track_send(self._send_message(feedback))
 
             def on_checkpoint(ckpt: CheckpointUploadMessage):
-                _track_send(self._send_message(ckpt))
+                if self._checkpoint_in_flight and ckpt.step > 0:
+                    # Avoid piling multi-MB uploads onto Wi-Fi while one is still transferring
+                    return
+
+                async def _send_ckpt():
+                    self._checkpoint_in_flight = True
+                    try:
+                        await self._send_message(ckpt)
+                    finally:
+                        self._checkpoint_in_flight = False
+
+                _track_send(_send_ckpt())
 
             def request_more_batches(target_count: int = 32, force: bool = False):
                 if not self.batch_queue or self.batch_queue.is_finished or not self.batch_queue.has_ram_budget():

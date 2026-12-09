@@ -295,3 +295,24 @@ class Dispatcher:
             if worker.active_task_id == task_id:
                 worker.active_task_id = None
                 worker.task_state = TaskState.IDLE
+
+    async def stop_all_ml_jobs(self):
+        """
+        Broadcasts STOP command to all workers running ML training tasks.
+        """
+        for task_id, job in list(self.active_jobs.items()):
+            if job.get("task_type") == TaskType.ML_TRAIN and job.get("state") in (TaskState.RUNNING, TaskState.INITIALIZING, TaskState.PAUSED):
+                job["state"] = TaskState.CANCELLED
+                job["message"] = "Stopped by user"
+                await self.data_streamer.remove_session(task_id)
+
+        cmd_msg = CommandMessage(command="STOP")
+        msg_str = pack_message(cmd_msg)
+        for worker in self.worker_manager.get_online_workers():
+            if worker.websocket:
+                try:
+                    await worker.websocket.send_text(msg_str)
+                except Exception:
+                    pass
+            worker.active_task_id = None
+            worker.task_state = TaskState.IDLE

@@ -230,6 +230,24 @@ def stop_mining(
         console.print(f"[bold red]Error connecting to Master: {e}[/bold red]")
 
 
+@app.command("stop-job")
+def stop_job(
+    server: str = typer.Option("http://localhost:8000", help="Master server URL"),
+):
+    """
+    Stops all active ML training jobs on connected worker nodes immediately.
+    """
+    try:
+        with httpx.Client(timeout=5.0) as client:
+            resp = client.post(f"{server}/api/jobs/stop")
+            if resp.status_code == 200:
+                console.print("[bold green][OK] ML training jobs stopped across all worker nodes.[/bold green]")
+            else:
+                console.print(f"[bold red]Failed to stop ML jobs: {resp.text}[/bold red]")
+    except Exception as e:
+        console.print(f"[bold red]Error connecting to Master: {e}[/bold red]")
+
+
 @app.command("run-example")
 def run_example(
     name: str = typer.Option("synthetic", help="Example workload ('synthetic', 'cnn', or 'benchmark')"),
@@ -339,21 +357,25 @@ def run_example(
                             else:
                                 idle_ticks += 1
 
+                            # Only stop polling if Master marks job terminal, steps reached, or an alive worker explicitly became idle
                             if (state and state.lower() in ("completed", "done", "failed", "cancelled")) or cur_step >= total_steps or (cur_step >= total_steps - 1 and idle_ticks >= 4):
                                 progress.update(train_task, completed=total_steps)
                                 break
 
-                            # If no progress for 5s, check if all assigned workers have finished/gone idle
-                            if idle_ticks >= 10:
+                            if idle_ticks >= 16:
                                 w_resp = client.get(f"{server}/api/workers")
                                 if w_resp.status_code == 200:
                                     w_list = w_resp.json().get("workers", [])
-                                    still_running = any(
+                                    any_alive_running = any(
                                         w.get("is_alive") and w.get("active_task_id") == task_id
                                         for w in w_list
                                     )
-                                    if not still_running:
-                                        progress.update(train_task, completed=total_steps)
+                                    any_alive_idle = any(
+                                        w.get("is_alive") and w.get("task_state") == "idle"
+                                        for w in w_list
+                                    )
+                                    if any_alive_idle and not any_alive_running:
+                                        console.print("\n[yellow]Worker finished early or went idle.[/yellow]")
                                         break
                     except Exception:
                         pass

@@ -8,7 +8,7 @@ import logging
 from typing import Optional, Dict, Any, List
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from distri_grid.protocol.messages import (
     MessageType,
@@ -24,7 +24,7 @@ from distri_grid.protocol.messages import (
     TaskStatusMessage,
     TaskState,
 )
-from distri_grid.protocol.serialization import pack_message, unpack_message
+from distri_grid.protocol.serialization import pack_message, unpack_message, deserialize_tensors
 from distri_grid.master.worker_manager import WorkerManager
 from distri_grid.master.data_streamer import DataStreamer
 from distri_grid.master.checkpoint_manager import CheckpointManager
@@ -158,34 +158,31 @@ class GPUStressConvNet(nn.Module):
             nn.ReLU(inplace=True),
         )
         self.stage1 = nn.Sequential(
-            nn.Conv2d(256, 256, kernel_size=3, padding=1),
-            nn.BatchNorm2d(256),
+            nn.Conv2d(256, 128, kernel_size=3, padding=1),
+            nn.BatchNorm2d(128),
             nn.ReLU(inplace=True),
-            nn.Conv2d(256, 256, kernel_size=3, padding=1),
-            nn.BatchNorm2d(256),
+            nn.Conv2d(128, 128, kernel_size=3, padding=1),
+            nn.BatchNorm2d(128),
             nn.ReLU(inplace=True),
-            nn.Conv2d(256, 256, kernel_size=3, padding=1),
-            nn.BatchNorm2d(256),
+            nn.Conv2d(128, 128, kernel_size=3, padding=1),
+            nn.BatchNorm2d(128),
             nn.ReLU(inplace=True),
             nn.MaxPool2d(2, 2),
         )
         self.stage2 = nn.Sequential(
-            nn.Conv2d(256, 512, kernel_size=3, padding=1),
-            nn.BatchNorm2d(512),
+            nn.Conv2d(128, 256, kernel_size=3, padding=1),
+            nn.BatchNorm2d(256),
             nn.ReLU(inplace=True),
-            nn.Conv2d(512, 512, kernel_size=3, padding=1),
-            nn.BatchNorm2d(512),
-            nn.ReLU(inplace=True),
-            nn.Conv2d(512, 512, kernel_size=3, padding=1),
-            nn.BatchNorm2d(512),
+            nn.Conv2d(256, 256, kernel_size=3, padding=1),
+            nn.BatchNorm2d(256),
             nn.ReLU(inplace=True),
             nn.AdaptiveAvgPool2d((1, 1)),
         )
         self.classifier = nn.Sequential(
             nn.Flatten(),
-            nn.Linear(512, 512),
+            nn.Linear(256, 256),
             nn.ReLU(inplace=True),
-            nn.Linear(512, 10),
+            nn.Linear(256, 10),
         )
 
     def forward(self, x):
@@ -225,17 +222,96 @@ class ClassifierNet(nn.Module):
     dataloader = DataLoader(dataset, batch_size=req.batch_size, shuffle=True)
     total_steps = len(dataloader) * req.epochs
 
+    ckpt_interval = 100 if workload in ("cnn", "mnist", "stress", "gpu", "benchmark") else 25
     task_id = f"demo_ml_{int(time.time())}"
     job_info = await dispatcher.submit_ml_job(
         task_id=task_id,
         model_code=model_code,
         model_class_name=model_class_name,
-        hyperparams={"lr": req.lr, "optimizer": "Adam", "loss": "CrossEntropyLoss"},
+        hyperparams={
+            "lr": req.lr,
+            "optimizer": "Adam",
+            "loss": "CrossEntropyLoss",
+            "checkpoint_interval_steps": ckpt_interval,
+        },
         dataloader=dataloader,
         epochs=req.epochs,
         target_worker_ids=target_worker_ids,
     )
     return {"status": "submitted", "task_id": task_id, "total_steps": total_steps, "job": job_info}
+
+
+class CustomJobSubmitRequest(BaseModel):
+    model_code: str
+    model_class_name: str
+    tensors_b64: str
+    batch_size: int = 32
+    epochs: int = 5
+    lr: float = 0.001
+    optimizer: str = "Adam"
+    loss: str = "CrossEntropyLoss"
+    checkpoint_interval_steps: int = 25
+    model_kwargs: Dict[str, Any] = Field(default_factory=dict)
+    job_id: Optional[str] = None
+    target_worker: Optional[str] = None
+
+
+@app.post("/api/jobs/submit")
+async def submit_custom_job(req: CustomJobSubmitRequest):
+    """Receives a custom nn.Module and dataset tensors from DistriTrainer SDK and streams to worker GPUs."""
+    from torch.utils.data import DataLoader, TensorDataset
+
+    online_workers = worker_manager.get_online_workers()
+    if not online_workers:
+        raise HTTPException(status_code=400, detail="No online workers connected to accept ML job.")
+
+    target_worker_ids = None
+    if req.target_worker:
+        needle = req.target_worker.strip().lower()
+        matched = [
+            w.worker_id for w in online_workers
+            if w.worker_id.lower() == needle or w.name.lower() == needle
+        ]
+        if not matched:
+            raise HTTPException(status_code=404, detail=f"Online worker '{req.target_worker}' not found.")
+        target_worker_ids = matched
+
+    tensors = await asyncio.to_thread(deserialize_tensors, req.tensors_b64, "cpu")
+    inputs = tensors.get("inputs")
+    targets = tensors.get("targets")
+    if inputs is None or targets is None:
+        raise HTTPException(status_code=400, detail="tensors_b64 must contain 'inputs' and 'targets'.")
+
+    dataset = TensorDataset(inputs, targets)
+    dataloader = DataLoader(dataset, batch_size=max(1, req.batch_size), shuffle=True)
+    total_steps = len(dataloader) * req.epochs
+
+    task_id = req.job_id or f"train_{req.model_class_name.lower()}_{int(time.time())}"
+    hyperparams = {
+        "lr": req.lr,
+        "optimizer": req.optimizer,
+        "loss": req.loss,
+        "epochs": req.epochs,
+        "checkpoint_interval_steps": req.checkpoint_interval_steps,
+        "model_kwargs": req.model_kwargs,
+    }
+    job_info = await dispatcher.submit_ml_job(
+        task_id=task_id,
+        model_code=req.model_code,
+        model_class_name=req.model_class_name,
+        hyperparams=hyperparams,
+        dataloader=dataloader,
+        epochs=req.epochs,
+        target_worker_ids=target_worker_ids,
+    )
+    return {"status": "submitted", "task_id": task_id, "total_steps": total_steps, "job": job_info}
+
+
+@app.post("/api/jobs/stop")
+async def stop_ml_jobs():
+    """Stops any active ML training jobs across all workers."""
+    await dispatcher.stop_all_ml_jobs()
+    return {"status": "stopped"}
 
 
 @app.get("/api/jobs/{task_id}")

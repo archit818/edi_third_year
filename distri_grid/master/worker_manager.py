@@ -35,8 +35,8 @@ class WorkerSession:
 
     @property
     def is_alive(self) -> bool:
-        # If no heartbeat received in last 8 seconds, consider disconnected
-        return (time.time() - self.last_heartbeat_time) < 8.0
+        # If no heartbeat received in last 20 seconds, consider disconnected
+        return (time.time() - self.last_heartbeat_time) < 20.0
 
     def to_dict(self) -> Dict[str, Any]:
         return {

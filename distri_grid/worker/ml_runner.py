@@ -58,7 +58,8 @@ class MLRunner:
             model_cls = local_scope.get(assign_msg.model_class_name)
             if not model_cls:
                 raise ValueError(f"Class '{assign_msg.model_class_name}' not found in provided model_code.")
-            self.model = model_cls()
+            model_kwargs = hyperparams.get("model_kwargs") or {}
+            self.model = model_cls(**model_kwargs)
         else:
             # Fallback simple linear/mlp model if none specified
             in_dim = hyperparams.get("input_dim", 784)
@@ -210,110 +211,114 @@ class MLRunner:
 
         step_counter = 0
         last_ckpt_bucket = 0
-        while self.is_running:
-            if self.is_paused:
-                await asyncio.sleep(0.5)
-                continue
+        try:
+            while self.is_running:
+                if self.is_paused:
+                    await asyncio.sleep(0.5)
+                    continue
 
-            await _maybe_autotune()
+                await _maybe_autotune()
 
-            # Keep staging buffer topped up asynchronously
-            if self.batch_queue.queue.qsize() <= max(4, buffer_target // 2) and not self.batch_queue.is_finished:
-                _request_batches(buffer_target)
+                # Keep staging buffer topped up asynchronously
+                if self.batch_queue.queue.qsize() <= max(4, buffer_target // 2) and not self.batch_queue.is_finished:
+                    _request_batches(buffer_target)
 
-            # Pull 1..coalesce_k buffered batches without blocking for missing extras
-            batch_data = await self.batch_queue.get_coalesced_batch(coalesce_k=coalesce_k, timeout=5.0)
-            if batch_data is None:
-                if self.batch_queue.is_finished:
-                    logger.info("Dataset stream completed. Ending training loop.")
-                    break
-                # Force refill if queue timed out waiting for network
-                _request_batches(buffer_target, force=True)
-                continue
+                # Pull 1..coalesce_k buffered batches without blocking for missing extras
+                batch_data = await self.batch_queue.get_coalesced_batch(coalesce_k=coalesce_k, timeout=5.0)
+                if batch_data is None:
+                    if self.batch_queue.is_finished:
+                        logger.info("Dataset stream completed. Ending training loop.")
+                        break
+                    # Force refill if queue timed out waiting for network
+                    _request_batches(buffer_target, force=True)
+                    continue
 
-            tensors = batch_data["tensors"]
-            epoch = batch_data["epoch"]
-            step = batch_data["step"]
-            is_last = batch_data["is_last"]
-            coalesced_count = batch_data.get("coalesced_count", 1)
+                tensors = batch_data["tensors"]
+                epoch = batch_data["epoch"]
+                step = batch_data["step"]
+                is_last = batch_data["is_last"]
+                coalesced_count = batch_data.get("coalesced_count", 1)
 
-            inputs = tensors.get("inputs")
-            targets = tensors.get("targets")
+                inputs = tensors.get("inputs")
+                targets = tensors.get("targets")
 
-            if inputs is None or targets is None:
-                continue
+                if inputs is None or targets is None:
+                    continue
 
-            # Run GPU forward/backward pass off the event loop so WebSocket prefetching runs concurrently
-            try:
-                loss_val, acc_val, throughput, step_time, eff_bs = await asyncio.to_thread(
-                    _train_step, inputs, targets
-                )
-            except torch.cuda.OutOfMemoryError:
-                torch.cuda.empty_cache()
-                max_coalesce_k = max(1, coalesce_k // 2)
-                coalesce_k = max(1, coalesce_k // 2)
-                logger.warning(f"[AutoTuner] CUDA OOM! Backing off coalesce_k={coalesce_k}")
-                # Retry on current batch (if large, split in half)
-                half = max(1, inputs.size(0) // 2)
-                loss_val, acc_val, throughput, step_time, eff_bs = await asyncio.to_thread(
-                    _train_step, inputs[:half], targets[:half]
-                )
-            except Exception as e:
-                if self.device.type != "cpu":
-                    logger.warning(f"CUDA step failed ({e}). Falling back to CPU.")
-                    self.device = torch.device("cpu")
-                    self.model.to(self.device)
+                # Run GPU forward/backward pass off the event loop so WebSocket prefetching runs concurrently
+                try:
                     loss_val, acc_val, throughput, step_time, eff_bs = await asyncio.to_thread(
                         _train_step, inputs, targets
                     )
-                else:
-                    raise
+                except torch.cuda.OutOfMemoryError:
+                    torch.cuda.empty_cache()
+                    max_coalesce_k = max(1, coalesce_k // 2)
+                    coalesce_k = max(1, coalesce_k // 2)
+                    logger.warning(f"[AutoTuner] CUDA OOM! Backing off coalesce_k={coalesce_k}")
+                    half = max(1, inputs.size(0) // 2)
+                    loss_val, acc_val, throughput, step_time, eff_bs = await asyncio.to_thread(
+                        _train_step, inputs[:half], targets[:half]
+                    )
+                except Exception as e:
+                    if self.device.type != "cpu":
+                        logger.warning(f"CUDA step failed ({e}). Falling back to CPU.")
+                        self.device = torch.device("cpu")
+                        self.model.to(self.device)
+                        loss_val, acc_val, throughput, step_time, eff_bs = await asyncio.to_thread(
+                            _train_step, inputs, targets
+                        )
+                    else:
+                        raise
 
-            step_counter += coalesced_count
+                step_counter += coalesced_count
 
-            feedback = StepFeedbackMessage(
-                task_id=self.task_assign.task_id,
-                worker_id=worker_id,
-                epoch=epoch,
-                step=step,
-                loss=round(loss_val, 4),
-                accuracy=acc_val,
-                throughput_samples_sec=round(throughput, 1),
-                step_time_sec=round(step_time, 4),
-                gpu_util_percent=last_gpu_util,
-                effective_batch_size=eff_bs,
-                buffer_depth=self.batch_queue.queue.qsize(),
-            )
-            on_step_feedback(feedback)
-
-            del inputs, targets
-
-            ckpt_bucket = step_counter // max(1, self.checkpoint_interval_steps)
-            if ckpt_bucket > last_ckpt_bucket or is_last:
-                last_ckpt_bucket = ckpt_bucket
-                # Include optimizer state on final checkpoint; keep intermediate syncs compact
-                state_bundle = {"model_state_dict": self.model.state_dict()}
-                if is_last:
-                    state_bundle["optimizer_state_dict"] = self.optimizer.state_dict()
-                ckpt_payload = await asyncio.to_thread(serialize_model_state, state_bundle)
-                ckpt_msg = CheckpointUploadMessage(
+                feedback = StepFeedbackMessage(
                     task_id=self.task_assign.task_id,
                     worker_id=worker_id,
                     epoch=epoch,
                     step=step,
-                    loss=loss_val,
+                    loss=round(loss_val, 4),
                     accuracy=acc_val,
-                    state_dict_b64=ckpt_payload,
+                    throughput_samples_sec=round(throughput, 1),
+                    step_time_sec=round(step_time, 4),
+                    gpu_util_percent=last_gpu_util,
+                    effective_batch_size=eff_bs,
+                    buffer_depth=self.batch_queue.queue.qsize(),
                 )
-                on_checkpoint(ckpt_msg)
+                on_step_feedback(feedback)
 
-            if is_last:
-                break
+                del inputs, targets
 
-        if self.device.type == "cuda":
-            torch.cuda.empty_cache()
+                ckpt_bucket = step_counter // max(1, self.checkpoint_interval_steps)
+                if ckpt_bucket > last_ckpt_bucket or is_last:
+                    last_ckpt_bucket = ckpt_bucket
+                    # Include optimizer state on final checkpoint; keep intermediate syncs compact
+                    state_bundle = {"model_state_dict": self.model.state_dict()}
+                    if is_last:
+                        state_bundle["optimizer_state_dict"] = self.optimizer.state_dict()
+                    ckpt_payload = await asyncio.to_thread(serialize_model_state, state_bundle)
+                    ckpt_msg = CheckpointUploadMessage(
+                        task_id=self.task_assign.task_id,
+                        worker_id=worker_id,
+                        epoch=epoch,
+                        step=step,
+                        loss=loss_val,
+                        accuracy=acc_val,
+                        state_dict_b64=ckpt_payload,
+                    )
+                    on_checkpoint(ckpt_msg)
 
-        self.is_running = False
+                if is_last:
+                    break
+        finally:
+            self.is_running = False
+            if self.batch_queue:
+                self.batch_queue.clear()
+            self.model = None
+            self.optimizer = None
+            self.criterion = None
+            if self.device.type == "cuda":
+                torch.cuda.empty_cache()
 
     def pause(self):
         self.is_paused = True
