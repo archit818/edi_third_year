@@ -124,14 +124,48 @@ class MLRunner:
 
         logger.info(f"Starting PyTorch training loop on device: {self.device}")
 
+        # Prefill the batch queue so GPU doesn't stall on initial network round-trip
+        try:
+            request_more_batches_cb(8)
+        except TypeError:
+            request_more_batches_cb()
+
+        def _train_step(inputs: torch.Tensor, targets: torch.Tensor):
+            t0 = time.time()
+            self.optimizer.zero_grad(set_to_none=True)
+            outputs = self.model(inputs)
+            loss = self.criterion(outputs, targets)
+            loss.backward()
+            self.optimizer.step()
+            if self.device.type == "cuda":
+                torch.cuda.synchronize()
+            step_time = max(0.0001, time.time() - t0)
+            loss_val = float(loss.item())
+
+            acc_val = None
+            if len(outputs.shape) > 1 and outputs.shape[1] > 1:
+                preds = torch.argmax(outputs, dim=1)
+                correct = (preds == targets).sum().item()
+                total = targets.size(0)
+                acc_val = round((correct / total) * 100, 2)
+                throughput = total / step_time
+            else:
+                throughput = inputs.size(0) / step_time
+
+            return loss_val, acc_val, throughput, step_time
+
         step_counter = 0
         while self.is_running:
             if self.is_paused:
                 await asyncio.sleep(0.5)
                 continue
 
-            # Signal master to stream batches if queue has space
-            request_more_batches_cb()
+            # Keep prefetch buffer topped up without spamming on every step
+            if self.batch_queue.queue.qsize() <= 4 and not self.batch_queue.is_finished:
+                try:
+                    request_more_batches_cb(4)
+                except TypeError:
+                    request_more_batches_cb()
 
             # Retrieve next batch from in-memory queue (waits up to 5 seconds)
             batch_data = await self.batch_queue.get_next_batch(timeout=5.0)
@@ -155,8 +189,8 @@ class MLRunner:
                 continue
 
             try:
-                inputs = inputs.to(self.device)
-                targets = targets.to(self.device)
+                inputs = inputs.to(self.device, non_blocking=True)
+                targets = targets.to(self.device, non_blocking=True)
             except Exception as e:
                 logger.warning(f"Tensor transfer to {self.device} failed ({e}). Falling back to CPU.")
                 self.device = torch.device("cpu")
@@ -164,28 +198,10 @@ class MLRunner:
                 inputs = inputs.to(self.device)
                 targets = targets.to(self.device)
 
-            # Training forward & backward pass
-            t0 = time.time()
-            self.optimizer.zero_grad()
-            outputs = self.model(inputs)
-            loss = self.criterion(outputs, targets)
-            loss.backward()
-            self.optimizer.step()
-            step_time = max(0.0001, time.time() - t0)
+            # Run GPU forward/backward pass off the event loop so WebSocket prefetching runs concurrently
+            loss_val, acc_val, throughput, step_time = await asyncio.to_thread(_train_step, inputs, targets)
 
             step_counter += 1
-            loss_val = float(loss.item())
-
-            # Calculate accuracy if classification
-            acc_val = None
-            if len(outputs.shape) > 1 and outputs.shape[1] > 1:
-                preds = torch.argmax(outputs, dim=1)
-                correct = (preds == targets).sum().item()
-                total = targets.size(0)
-                acc_val = round((correct / total) * 100, 2)
-                throughput = total / step_time
-            else:
-                throughput = inputs.size(0) / step_time
 
             # Report step feedback to master
             feedback = StepFeedbackMessage(
@@ -200,17 +216,17 @@ class MLRunner:
             )
             on_step_feedback(feedback)
 
-            # Clean memory immediately
-            del inputs, targets, outputs, loss
-            if self.device.type == "cuda":
-                torch.cuda.empty_cache()
+            del inputs, targets
 
             # Upload checkpoint periodically or on last batch
             if (step_counter % self.checkpoint_interval_steps == 0) or is_last:
-                ckpt_payload = serialize_model_state({
-                    "model_state_dict": self.model.state_dict(),
-                    "optimizer_state_dict": self.optimizer.state_dict(),
-                })
+                ckpt_payload = await asyncio.to_thread(
+                    serialize_model_state,
+                    {
+                        "model_state_dict": self.model.state_dict(),
+                        "optimizer_state_dict": self.optimizer.state_dict(),
+                    },
+                )
                 ckpt_msg = CheckpointUploadMessage(
                     task_id=self.task_assign.task_id,
                     worker_id=worker_id,
@@ -224,6 +240,9 @@ class MLRunner:
 
             if is_last:
                 break
+
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
 
         self.is_running = False
 

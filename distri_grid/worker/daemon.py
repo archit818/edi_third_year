@@ -187,7 +187,7 @@ class WorkerDaemon:
         if assign_msg.task_type == TaskType.ML_TRAIN:
             logger.info(f"Received ML Training task: {assign_msg.task_id}")
             # Zero-disk in-memory batch queue
-            self.batch_queue = StreamingBatchQueue(max_prefetch=4, device=self.device)
+            self.batch_queue = StreamingBatchQueue(max_prefetch=8, device=self.device)
             self.ml_runner.initialize_task(assign_msg, self.batch_queue)
 
             # Define callbacks for runner
@@ -197,11 +197,11 @@ class WorkerDaemon:
             def on_checkpoint(ckpt: CheckpointUploadMessage):
                 asyncio.create_task(self._send_message(ckpt))
 
-            def request_more_batches():
+            def request_more_batches(count: int = 4):
                 req = BatchRequestMessage(
                     task_id=assign_msg.task_id,
                     worker_id=self.worker_id,
-                    request_count=2,
+                    request_count=count,
                 )
                 asyncio.create_task(self._send_message(req))
 

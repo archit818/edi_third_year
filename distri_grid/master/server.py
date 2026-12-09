@@ -17,6 +17,7 @@ from distri_grid.protocol.messages import (
     HeartbeatMessage,
     BaseMessage,
     BatchRequestMessage,
+    BatchDataMessage,
     StepFeedbackMessage,
     CheckpointUploadMessage,
     MiningFeedbackMessage,
@@ -120,18 +121,57 @@ async def run_synthetic_job(req: SyntheticJobRequest):
     if not worker_manager.get_online_workers():
         raise HTTPException(status_code=400, detail="No online workers connected to accept ML job.")
 
-    num_samples = 640
-    in_features = 32
-    num_classes = 4
+    workload = req.name.strip().lower()
+    if workload in ("cnn", "mnist", "stress", "gpu"):
+        num_samples = 2048
+        num_classes = 10
+        X = torch.randn(num_samples, 3, 64, 64)
+        y = torch.randint(0, num_classes, (num_samples,))
+        model_class_name = "GPUStressConvNet"
+        model_code = """
+import torch
+import torch.nn as nn
 
-    X = torch.randn(num_samples, in_features)
-    weights = torch.randn(in_features, num_classes)
-    y = torch.argmax(torch.matmul(X, weights) + 0.1 * torch.randn(num_samples, num_classes), dim=1)
+class GPUStressConvNet(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.features = nn.Sequential(
+            nn.Conv2d(3, 64, kernel_size=3, padding=1),
+            nn.BatchNorm2d(64),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(64, 128, kernel_size=3, padding=1),
+            nn.BatchNorm2d(128),
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(2, 2),
+            nn.Conv2d(128, 256, kernel_size=3, padding=1),
+            nn.BatchNorm2d(256),
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(2, 2),
+            nn.Conv2d(256, 256, kernel_size=3, padding=1),
+            nn.BatchNorm2d(256),
+            nn.ReLU(inplace=True),
+            nn.AdaptiveAvgPool2d((4, 4)),
+        )
+        self.classifier = nn.Sequential(
+            nn.Flatten(),
+            nn.Linear(256 * 4 * 4, 512),
+            nn.ReLU(inplace=True),
+            nn.Linear(512, 10),
+        )
 
-    dataset = TensorDataset(X, y)
-    dataloader = DataLoader(dataset, batch_size=req.batch_size, shuffle=True)
+    def forward(self, x):
+        return self.classifier(self.features(x))
+"""
+    else:
+        num_samples = 640
+        in_features = 32
+        num_classes = 4
 
-    model_code = """
+        X = torch.randn(num_samples, in_features)
+        weights = torch.randn(in_features, num_classes)
+        y = torch.argmax(torch.matmul(X, weights) + 0.1 * torch.randn(num_samples, num_classes), dim=1)
+        model_class_name = "ClassifierNet"
+        model_code = """
 import torch
 import torch.nn as nn
 
@@ -148,16 +188,21 @@ class ClassifierNet(nn.Module):
     def forward(self, x):
         return self.net(x)
 """
+
+    dataset = TensorDataset(X, y)
+    dataloader = DataLoader(dataset, batch_size=req.batch_size, shuffle=True)
+    total_steps = len(dataloader) * req.epochs
+
     task_id = f"demo_ml_{int(time.time())}"
     job_info = await dispatcher.submit_ml_job(
         task_id=task_id,
         model_code=model_code,
-        model_class_name="ClassifierNet",
+        model_class_name=model_class_name,
         hyperparams={"lr": req.lr, "optimizer": "Adam", "loss": "CrossEntropyLoss"},
         dataloader=dataloader,
         epochs=req.epochs,
     )
-    return {"status": "submitted", "task_id": task_id, "job": job_info}
+    return {"status": "submitted", "task_id": task_id, "total_steps": total_steps, "job": job_info}
 
 
 @app.get("/api/jobs/{task_id}")
@@ -205,20 +250,23 @@ async def worker_websocket_endpoint(websocket: WebSocket, worker_id: str):
 
             elif msg.type == MessageType.BATCH_REQUEST:
                 req_msg: BatchRequestMessage = msg
-                batch = await data_streamer.get_next_batch(req_msg.task_id, worker_id)
-                if batch:
-                    await websocket.send_text(pack_message(batch))
-                else:
-                    # End of streaming dataset reached
-                    end_batch = BatchDataMessage(
-                        task_id=req_msg.task_id,
-                        batch_id=-1,
-                        epoch=-1,
-                        step=-1,
-                        is_last_batch=True,
-                        tensor_payload_b64="",
-                    )
-                    await websocket.send_text(pack_message(end_batch))
+                count = max(1, min(req_msg.request_count, 8))
+                for _ in range(count):
+                    batch = await data_streamer.get_next_batch(req_msg.task_id, worker_id)
+                    if batch:
+                        await websocket.send_text(pack_message(batch))
+                    else:
+                        # End of streaming dataset reached
+                        end_batch = BatchDataMessage(
+                            task_id=req_msg.task_id,
+                            batch_id=-1,
+                            epoch=-1,
+                            step=-1,
+                            is_last_batch=True,
+                            tensor_payload_b64="",
+                        )
+                        await websocket.send_text(pack_message(end_batch))
+                        break
 
             elif msg.type == MessageType.STEP_FEEDBACK:
                 step_msg: StepFeedbackMessage = msg
